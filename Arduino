@@ -1,0 +1,753 @@
+#include <HX711.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+
+const char* WIFI_SSID      = "STTD New Spirit";
+const char* WIFI_PASSWORD  = "ptdi2024!";
+const char* ESP32_ENDPOINT = "https://jtobiot.com/jto_php/api/esp32.php";
+const char* API_KEY        = "JTOIOT2026STTD";
+
+const bool  PUSH_TO_SERVER = true;
+const char* TIMBANGAN_ID   = "TIMBANGAN-1";
+
+#define MODE_KALIBRASI false
+float calibration_factor = 411.5;    
+
+const long OVERLOAD_LIMIT = 400;     
+
+#define DOUT        26
+#define CLK         27
+#define SERVO1_PIN  18
+#define SERVO2_PIN  19
+
+const int CLOSE_POS = 120;
+const int OPEN_POS  = 30;
+
+#define NUM_READINGS        5       
+#define STABLE_READINGS     4       
+#define READING_INTERVAL    150     
+#define STABILITY_THRESHOLD 2       
+#define MIN_WEIGHT_TRIGGER  10      
+#define MIN_WEIGHT_IDLE     8       
+#define STABLE_HOLD_DURATION  2000  
+#define HOLD_STABILITY_THRESH 3     
+#define EMA_ALPHA     0.35f         
+#define MEDIAN_WINDOW 3             
+
+float weightBuffer[NUM_READINGS];
+int   bufferIndex  = 0;
+bool  bufferFull   = false;
+
+float emaValue       = 0.0f;
+bool  emaReady       = false;
+
+float medBuf[MEDIAN_WINDOW];
+int   medIndex = 0;
+bool  medFull  = false;
+
+float average        = 0.0f;
+float lastAverage    = 0.0f;
+int   stableCount    = 0;
+
+float lastStableWeight = 0.0f;
+String lastStatus      = "";
+
+bool  servoUpdated  = false;
+bool  dataPushed    = false;
+bool  wifiConnected = false;
+String wifiIP       = "";
+
+unsigned long stableHoldStart  = 0;
+float         stableHoldWeight = 0.0f;
+
+unsigned long lastReadTime  = 0;
+unsigned long lastCheckWifi = 0;
+
+HX711             scale;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo             servo1;
+Servo             servo2;
+WebServer         server(80);
+
+enum SystemState { IDLE, WEIGHING, STABLE_HOLD, DONE };
+SystemState systemState = IDLE;
+
+void lcdPrint(int row, String msg) {
+  while (msg.length() < 16) msg += " ";
+  lcd.setCursor(0, row);
+  lcd.print(msg.substring(0, 16));
+}
+
+void lcdShowError(String kode, String pesan) {
+  lcdPrint(0, "ERR:" + kode + "        ");
+  lcdPrint(1, pesan);
+  Serial.println("[LCD ERR] " + kode + ": " + pesan);
+  delay(2000);
+  if (pesan.length() > 16) {
+    for (int i = 0; i <= (int)pesan.length() - 16; i++) {
+      lcdPrint(1, pesan.substring(i));
+      delay(350);
+    }
+    delay(1000);
+  }
+}
+
+void lcdShowOK(String b0, String b1) {
+  lcdPrint(0, b0);
+  lcdPrint(1, b1);
+  delay(2000);
+}
+
+String currentStatus(float berat) {
+  return (berat > OVERLOAD_LIMIT) ? "overload" : "normal";
+}
+
+float applyMedianFilter(float newVal) {
+  medBuf[medIndex] = newVal;
+  medIndex = (medIndex + 1) % MEDIAN_WINDOW;
+  if (medIndex == 0) medFull = true;
+
+  int count = medFull ? MEDIAN_WINDOW : medIndex;
+  if (count == 0) return newVal;
+
+  // Copy ke array sementara untuk sorting
+  float sorted[MEDIAN_WINDOW];
+  for (int i = 0; i < count; i++) sorted[i] = medBuf[i];
+
+  // Insertion sort (ringan karena MEDIAN_WINDOW kecil)
+  for (int i = 1; i < count; i++) {
+    float key = sorted[i];
+    int j = i - 1;
+    while (j >= 0 && sorted[j] > key) {
+      sorted[j + 1] = sorted[j];
+      j--;
+    }
+    sorted[j + 1] = key;
+  }
+
+  return sorted[count / 2];   // Nilai tengah = median
+}
+
+float applyEMA(float newVal) {
+  if (!emaReady) {
+    emaValue = newVal;
+    emaReady = true;
+    return emaValue;
+  }
+  // Rumus EMA: ema = alpha * baru + (1 - alpha) * ema_lama
+  emaValue = (EMA_ALPHA * newVal) + ((1.0f - EMA_ALPHA) * emaValue);
+  return emaValue;
+}
+
+void resetFilters() {
+  emaReady  = false;
+  emaValue  = 0.0f;
+  medIndex  = 0;
+  medFull   = false;
+  bufferIndex = 0;
+  bufferFull  = false;
+  stableCount = 0;
+  lastAverage = 0.0f;
+  average     = 0.0f;
+  stableHoldStart  = 0;
+  stableHoldWeight = 0.0f;
+  for (int i = 0; i < NUM_READINGS;   i++) weightBuffer[i] = 0.0f;
+  for (int i = 0; i < MEDIAN_WINDOW;  i++) medBuf[i]       = 0.0f;
+}
+
+float readWeight() {
+  if (!scale.is_ready()) {
+    Serial.println("[WARN] HX711 not ready, return last value");
+    return average;
+  }
+
+  // Step 1: Baca raw (1 sample — lebih cepat dari get_units(10))
+  float raw = scale.get_units(1);
+
+  // Step 2: Median filter — eliminasi outlier/spike
+  float median = applyMedianFilter(raw);
+
+  // Step 3: EMA — smoothing responsif
+  float ema = applyEMA(median);
+
+  // Step 4: Masukkan ke circular buffer untuk average final
+  weightBuffer[bufferIndex] = ema;
+  bufferIndex = (bufferIndex + 1) % NUM_READINGS;
+  if (bufferIndex == 0) bufferFull = true;
+
+  // Step 5: Hitung rata-rata buffer
+  int count = bufferFull ? NUM_READINGS : bufferIndex;
+  if (count == 0) return 0.0f;
+
+  float sum = 0.0f;
+  for (int i = 0; i < count; i++) sum += weightBuffer[i];
+  float result = sum / count;
+
+  // Step 6: Clamp negatif
+  if (result < 0.0f) result = 0.0f;
+
+  return result;
+}
+
+void processWeighing() {
+  unsigned long now = millis();
+
+  // Non-blocking: hanya proses jika sudah waktunya
+  if (now - lastReadTime < READING_INTERVAL) return;
+  lastReadTime = now;
+
+  // Baca berat dengan pipeline filter
+  float currentWeight = readWeight();
+  average = currentWeight;
+
+  // Update LCD baris atas
+  lcd.setCursor(0, 0);
+  lcd.print("Berat:");
+  lcd.print((int)average);
+  lcd.print(" g    ");
+
+  // Cek delta untuk stabilitas
+  float delta = abs(average - lastAverage);
+  if (delta < STABILITY_THRESHOLD) {
+    stableCount++;
+    Serial.printf("[STABIL %d/%d] %.1f g (delta: %.2f)\n",
+                  stableCount, STABLE_READINGS, average, delta);
+  } else {
+    if (stableCount > 0) stableCount--;    // Turun perlahan, lebih toleran
+    Serial.printf("[BACA] %.1f g (delta: %.2f)\n", average, delta);
+  }
+  lastAverage = average;
+
+  // ── STATE MACHINE ──────────────────────────────────────────
+  switch (systemState) {
+
+    case IDLE:
+      servo1.write(CLOSE_POS);
+      servo2.write(CLOSE_POS);
+      servoUpdated = false;
+      dataPushed   = false;
+      lcdPrint(1, wifiConnected
+        ? ("IP:" + wifiIP).substring(0, 16)
+        : "Letakkan Beban  ");
+      if (average > MIN_WEIGHT_TRIGGER) {
+        systemState = WEIGHING;
+        stableCount = 0;
+        lastAverage = average;
+        Serial.println("[STATE] IDLE → WEIGHING");
+      }
+      break;
+
+    case WEIGHING:
+      servo1.write(CLOSE_POS);
+      servo2.write(CLOSE_POS);
+      {
+        // Progress bar stabilisasi di LCD baris bawah
+        String pb = "Stabil [";
+        int bars = map(min(stableCount, STABLE_READINGS), 0, STABLE_READINGS, 0, 6);
+        for (int i = 0; i < 6; i++) pb += (i < bars) ? "#" : "-";
+        pb += "]  ";
+        lcdPrint(1, pb);
+      }
+
+      // Beban diangkat sebelum stabil → kembali IDLE
+      if (average < MIN_WEIGHT_IDLE) {
+        resetFilters();
+        systemState = IDLE;
+        Serial.println("[STATE] WEIGHING → IDLE (beban diangkat)");
+        break;
+      }
+
+      // Stabil awal terkonfirmasi → masuk STABLE_HOLD
+      if (stableCount >= STABLE_READINGS) {
+        stableHoldStart  = millis();       // Catat waktu mulai tahan
+        stableHoldWeight = average;        // Snapshot berat saat masuk STABLE_HOLD
+        systemState      = STABLE_HOLD;
+        Serial.printf("[STATE] WEIGHING → STABLE_HOLD | %.1f g | Tahan %d ms\n",
+                      stableHoldWeight, STABLE_HOLD_DURATION);
+      }
+      break;
+
+    case STABLE_HOLD:
+      servo1.write(CLOSE_POS);
+      servo2.write(CLOSE_POS);
+      {
+        // Hitung sisa waktu tahan dan tampilkan di LCD
+        unsigned long elapsed  = millis() - stableHoldStart;
+        unsigned long remaining = (elapsed >= STABLE_HOLD_DURATION) ? 0
+                                  : (STABLE_HOLD_DURATION - elapsed);
+        String holdMsg = "Hold: " + String(remaining / 1000.0f, 1) + "s   ";
+        lcdPrint(1, holdMsg);
+
+        // Cek apakah berat MASIH stabil (tidak bergerak lebih dari threshold)
+        float holdDelta = abs(average - stableHoldWeight);
+        if (holdDelta > HOLD_STABILITY_THRESH) {
+          // Berat bergerak lagi! Reset dan kembali menimbang
+          stableCount = 0;
+          systemState = WEIGHING;
+          Serial.printf("[STATE] STABLE_HOLD → WEIGHING (bergerak lagi: delta=%.2f g)\n",
+                        holdDelta);
+          break;
+        }
+
+        // Update snapshot berat terbaru selama hold (biar makin presisi)
+        stableHoldWeight = average;
+
+        // Beban diangkat saat hold → kembali IDLE
+        if (average < MIN_WEIGHT_IDLE) {
+          resetFilters();
+          systemState = IDLE;
+          Serial.println("[STATE] STABLE_HOLD → IDLE (beban diangkat)");
+          break;
+        }
+
+        // Timer selesai → berat benar-benar stabil → kunci dan kirim
+        if (elapsed >= STABLE_HOLD_DURATION) {
+          lastStableWeight = stableHoldWeight;
+          lastStatus       = currentStatus(lastStableWeight);
+          dataPushed       = false;
+          servoUpdated     = false;
+          systemState      = DONE;
+          Serial.printf("[STATE] STABLE_HOLD → DONE | Berat final: %.1f g | Status: %s\n",
+                        lastStableWeight, lastStatus.c_str());
+        }
+      }
+      break;
+
+    case DONE:
+      // Buka/tutup portal sesuai status (satu kali)
+      if (!servoUpdated) {
+        if (lastStatus == "overload") {
+          servo1.write(OPEN_POS);
+          servo2.write(CLOSE_POS);
+        } else {
+          servo1.write(OPEN_POS);
+          servo2.write(OPEN_POS);
+        }
+        servoUpdated = true;
+      }
+
+      // Tampilan LCD DONE
+      lcdPrint(0, "Berat:" + String((int)lastStableWeight) + "g   ");
+      lcdPrint(1, lastStatus == "overload" ? "OVERLOAD!Kembali" : "Normal  Lanjut! ");
+
+      // Kirim data ke server (satu kali, setelah berat benar-benar stabil)
+      if (!dataPushed) {
+        Serial.println("[SEND] Berat stabil terkonfirmasi, mengirim ke server...");
+        pushDataToServer(lastStableWeight, lastStatus);
+        dataPushed = true;
+        // Refresh tampilan setelah push
+        lcdPrint(0, "Berat:" + String((int)lastStableWeight) + "g   ");
+        lcdPrint(1, lastStatus == "overload" ? "OVERLOAD!Kembali" : "Normal  Lanjut! ");
+      }
+
+      // Kembali ke IDLE jika beban diangkat
+      if (average < MIN_WEIGHT_IDLE) {
+        servo1.write(CLOSE_POS);
+        servo2.write(CLOSE_POS);
+        resetFilters();
+        systemState  = IDLE;
+        servoUpdated = false;
+        dataPushed   = false;
+        lcdPrint(0, "Siap Menimbang  ");
+        lcdPrint(1, wifiConnected
+          ? ("IP:" + wifiIP).substring(0, 16)
+          : "Letakkan Beban  ");
+        Serial.println("[STATE] DONE → IDLE");
+      }
+      break;
+  }
+}
+
+void runKalibrasi() {
+  lcdPrint(0, "MODE KALIBRASI");
+  lcdPrint(1, "Lihat Serial...");
+  Serial.println("\n╔═══════════════════════════╗");
+  Serial.println("║   MODE KALIBRASI HX711    ║");
+  Serial.println("║  t=Tare  r=Raw  q=Selesai ║");
+  Serial.println("║  +=+10   -=−10            ║");
+  Serial.println("║  a=+100  z=−100           ║");
+  Serial.println("╚═══════════════════════════╝\n");
+  scale.set_scale(calibration_factor);
+  scale.tare();
+  while (true) {
+    float b = scale.get_units(5);
+    Serial.printf("  Berat: %8.2f g | Factor: %.2f\r", b, calibration_factor);
+    lcdPrint(0, "B:" + String((int)b) + "g");
+    lcdPrint(1, "F:" + String((int)calibration_factor));
+    if (Serial.available()) {
+      char c = Serial.read();
+      Serial.println();
+      if      (c == 't') { scale.tare(); Serial.println("  Tare OK"); }
+      else if (c == '+') { calibration_factor += 10;  scale.set_scale(calibration_factor); }
+      else if (c == '-') { calibration_factor -= 10;  scale.set_scale(calibration_factor); }
+      else if (c == 'a') { calibration_factor += 100; scale.set_scale(calibration_factor); }
+      else if (c == 'z') { calibration_factor -= 100; scale.set_scale(calibration_factor); }
+      else if (c == 'r') { long raw = scale.read_average(10); Serial.println("  Raw: " + String(raw)); }
+      else if (c == 'q') {
+        Serial.println("\n  FACTOR FINAL: " + String(calibration_factor));
+        Serial.println("  Isi: float calibration_factor = " + String(calibration_factor) + ";");
+        lcdPrint(0, "Factor Final:");
+        lcdPrint(1, String(calibration_factor));
+        delay(8000);
+        break;
+      }
+    }
+    delay(200);
+  }
+}
+
+void connectWiFi() {
+  Serial.println("[WiFi] SSID: " + String(WIFI_SSID));
+  lcdPrint(0, "Connecting WiFi");
+  lcdPrint(1, String(WIFI_SSID).substring(0, 16));
+
+  if (String(WIFI_SSID) == "NAMA_WIFI") {
+    lcdShowError("CFG", "SSID Blm Diisi!");
+    return;
+  }
+
+  WiFi.disconnect(true);
+  delay(300);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  int att = 0;
+  while (WiFi.status() != WL_CONNECTED && att < 40) {
+    delay(500);
+    Serial.print(".");
+    att++;
+    if (att % 10 == 0) {
+      wl_status_t s = WiFi.status();
+      if (s == WL_CONNECT_FAILED) { lcdShowError("WiFi", "Password Salah!"); return; }
+      if (s == WL_NO_SSID_AVAIL)  { lcdShowError("WiFi", "SSID Tdk Ada!");   return; }
+    }
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConnected = true;
+    wifiIP = WiFi.localIP().toString();
+    Serial.println("[WiFi] OK! IP: " + wifiIP);
+    lcdShowOK("WiFi OK!", wifiIP);
+  } else {
+    Serial.println("[WiFi] Gagal. Offline.");
+    lcdShowError("WiFi", "Gagal Terhubung");
+  }
+}
+
+bool pingServer() {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  String url = String(ESP32_ENDPOINT) + "?action=ping&key=" + String(API_KEY);
+  http.begin(client, url);
+  http.setTimeout(6000);
+  int code = http.GET();
+  String resp = (code > 0) ? http.getString() : "";
+  http.end();
+
+  Serial.println("[PING] Code:" + String(code) + " Resp:" + resp);
+
+  if (code == 200) {
+    StaticJsonDocument<128> doc;
+    if (!deserializeJson(doc, resp) && doc["success"].as<bool>()) {
+      Serial.println("[PING] Server OK ✓");
+      return true;
+    }
+  }
+  Serial.println("[PING] Server tidak merespons dengan benar");
+  return false;
+}
+
+void handleWeight() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  StaticJsonDocument<256> doc;
+  doc["weight"]         = (int)average;
+  doc["axle1"]          = (int)(average * 0.45);
+  doc["axle2"]          = (int)(average * 0.55);
+  doc["temp"]           = 27.5;
+  doc["unit"]           = "g";
+  doc["status"]         = currentStatus(average);
+  doc["state"]          = systemState == IDLE ? "idle"
+                        : systemState == WEIGHING ? "weighing"
+                        : systemState == STABLE_HOLD ? "stable_hold" : "done";
+  doc["stable"]         = (systemState == DONE);
+  doc["stableCount"]    = stableCount;
+  doc["overload_limit"] = OVERLOAD_LIMIT;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleTare() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  scale.tare();
+  resetFilters();
+  systemState = IDLE;
+  servoUpdated = false;
+  dataPushed   = false;
+  lcdShowOK("TARE OK!", "Siap Menimbang");
+  server.send(200, "application/json", "{\"success\":true}");
+}
+
+void handleCalibrate() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  float ref = server.hasArg("ref") ? server.arg("ref").toFloat() : 0;
+  if (ref <= 0) {
+    server.send(400, "application/json", "{\"success\":false,\"message\":\"ref required\"}");
+    return;
+  }
+  scale.set_scale();
+  float raw = scale.get_units(10);
+  calibration_factor = raw / ref;
+  scale.set_scale(calibration_factor);
+  lcdShowOK("Kalib OK!", "F:" + String(calibration_factor, 1));
+  StaticJsonDocument<128> doc;
+  doc["success"] = true;
+  doc["factor"]  = calibration_factor;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleOptions() {
+  server.sendHeader("Access-Control-Allow-Origin",  "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type,X-API-Key");
+  server.send(204);
+}
+
+void handleRoot() {
+  String statusHtml = (average > OVERLOAD_LIMIT)
+    ? "<span class='warn'>OVERLOAD</span>"
+    : "<span class='ok'>NORMAL</span>";
+  String stateStr = (systemState == IDLE)        ? "IDLE"
+                  : (systemState == WEIGHING)    ? "WEIGHING"
+                  : (systemState == STABLE_HOLD) ? "STABLE_HOLD" : "DONE";
+
+  String h  = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+  h += "<meta http-equiv='refresh' content='1'>";
+  h += "<style>body{font-family:monospace;background:#0a1628;color:#e8f0fe;padding:20px;}";
+  h += "h2{color:#2196f3;}.ok{color:#00c853;font-weight:bold;}.warn{color:#ff6b35;font-weight:bold;}";
+  h += ".box{background:#0d1f3c;border:1px solid rgba(33,150,243,0.3);border-radius:8px;padding:14px;margin-bottom:12px;}";
+  h += "td{padding:4px 8px;}td:first-child{color:#90a4ae;width:160px;}</style></head><body>";
+  h += "<h2>&#x2696; ESP32 Timbang IoT v4.0</h2><div class='box'><table>";
+  h += "<tr><td>Berat</td><td><b>" + String((int)average) + " g</b></td></tr>";
+  h += "<tr><td>Status</td><td>" + statusHtml + "</td></tr>";
+  h += "<tr><td>State</td><td>" + stateStr + "</td></tr>";
+  h += "<tr><td>Stabil</td><td>" + String(stableCount) + "/" + String(STABLE_READINGS) + "</td></tr>";
+  h += "<tr><td>Hold Timer</td><td>"
+    + (systemState == STABLE_HOLD
+        ? String((millis() - stableHoldStart)) + " / " + String(STABLE_HOLD_DURATION) + " ms"
+        : "-")
+    + "</td></tr>";
+  h += "<tr><td>EMA Value</td><td>" + String(emaValue, 2) + " g</td></tr>";
+  h += "<tr><td>Factor</td><td>" + String(calibration_factor) + "</td></tr>";
+  h += "<tr><td>WiFi IP</td><td>" + wifiIP + " (" + String(WiFi.RSSI()) + " dBm)</td></tr>";
+  h += "<tr><td>Server</td><td>" + String(ESP32_ENDPOINT) + "</td></tr>";
+  h += "</table></div></body></html>";
+  server.send(200, "text/html", h);
+}
+
+void pushDataToServer(float berat, String status) {
+  if (!wifiConnected || !PUSH_TO_SERVER) {
+    Serial.println("[HTTP] Skip push (offline/disabled)");
+    return;
+  }
+
+  lcdPrint(0, "Cek server...   ");
+  lcdPrint(1, "Tunggu...       ");
+  bool serverOK = pingServer();
+  if (!serverOK) {
+    lcdShowError("PING", "Server tdk resp");
+    return;
+  }
+
+  Serial.println("[HTTP] Mengirim data...");
+  lcdPrint(0, "Kirim data...   ");
+  lcdPrint(1, String((int)berat) + "g " + status.substring(0, 8));
+
+  StaticJsonDocument<512> doc;
+  doc["plat"]            = "";
+  doc["type"]            = "Prototipe";
+  doc["cargo"]           = "Uji Timbang";
+  doc["weight"]          = (int)berat;
+  doc["limit"]           = (int)OVERLOAD_LIMIT;
+  doc["status"]          = status;
+  doc["origin"]          = String(TIMBANGAN_ID);
+  doc["tujuan"]          = "";
+  doc["suratJalan"]      = "";
+  doc["pemilikKomoditi"] = "";
+  doc["namaPemilik"]     = "";
+  doc["catatan"]         = "ESP32 auto | " + String(TIMBANGAN_ID) + " | " + String((int)berat) + "g";
+
+  JsonArray vios = doc.createNestedArray("violations");
+  if (status == "overload") vios.add("Daya Angkut");
+
+  String payload;
+  serializeJson(doc, payload);
+  Serial.println("[HTTP] Payload: " + payload);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+
+  String url = String(ESP32_ENDPOINT) + "?action=save&key=" + String(API_KEY);
+  Serial.println("[HTTP] URL: " + url);
+
+  http.begin(client, url);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", API_KEY);
+  http.setTimeout(12000);
+
+  int code    = http.POST(payload);
+  String resp = (code > 0) ? http.getString() : "";
+
+  Serial.println("[HTTP] Code: " + String(code));
+  Serial.println("[HTTP] Resp: " + resp);
+
+  if (code == 200) {
+    StaticJsonDocument<256> res;
+    DeserializationError err = deserializeJson(res, resp);
+    if (err) {
+      String preview = resp;
+      preview.replace("\n", " "); preview.replace("\r", ""); preview.replace("<", "");
+      lcdShowError("JSON", preview.substring(0, 16));
+    } else if (res["success"].as<bool>()) {
+      int savedId = res["id"] | 0;
+      Serial.println("[HTTP] ✓ Tersimpan! ID:" + String(savedId));
+      lcdShowOK("Upload OK!", "ID#" + String(savedId) + " tersimpan");
+    } else {
+      String msg = res["message"] | "Error";
+      lcdShowError("PHP", msg.substring(0, 16));
+    }
+  } else if (code == 401) {
+    lcdShowError("401", "API Key Salah!");
+    Serial.println("[HTTP] API Key tidak valid!");
+  } else if (code == 404) {
+    lcdShowError("404", "esp32.php TdkAda");
+    Serial.println("[HTTP] File esp32.php tidak ditemukan!");
+  } else if (code == 500) {
+    String preview = resp;
+    preview.replace("\n", " "); preview.replace("\r", "");
+    lcdShowError("500", preview.substring(0, 16));
+    Serial.println("[HTTP] Server error 500: " + resp);
+  } else if (code == -1) {
+    lcdShowError("-1", "Konek Gagal");
+    Serial.println("[HTTP] Koneksi gagal. Cek domain/internet.");
+  } else if (code == HTTPC_ERROR_READ_TIMEOUT) {
+    lcdShowError("TMO", "Server Timeout");
+  } else {
+    lcdShowError(String(code), "HTTP Error");
+  }
+
+  http.end();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n╔═══════════════════════════════════════╗");
+  Serial.println("║   JTO berbasis IoT                   ║");
+  Serial.println("║   URL: jtobiot.com                   ║");
+  Serial.println("║   Stabil target: 3-5 detik           ║");
+  Serial.println("╚═══════════════════════════════════════╝");
+
+  Wire.begin();
+  lcd.init();
+  lcd.backlight();
+  lcdPrint(0, "JTO berbasis IoT");
+  lcdPrint(1, "Initializing... ");
+  delay(1500);
+
+  // ── HX711 ──
+  scale.begin(DOUT, CLK);
+  delay(1500);
+  if (!scale.is_ready()) {
+    lcdShowError("HX711", "Cek Kabel!");
+    Serial.println("[ERROR] HX711 tidak terdeteksi!");
+    while (1) delay(1000);
+  }
+
+  if (MODE_KALIBRASI) {
+    scale.set_scale();
+    scale.tare();
+    runKalibrasi();
+  }
+
+  scale.set_scale(calibration_factor);
+  scale.tare();
+  Serial.println("[HX711] OK | Factor: " + String(calibration_factor));
+  Serial.println("[HX711] Tare OK");
+
+  // ── Servo ──
+  servo1.attach(SERVO1_PIN);
+  servo2.attach(SERVO2_PIN);
+  servo1.write(CLOSE_POS);
+  servo2.write(CLOSE_POS);
+  Serial.println("[SERVO] OK | Posisi: CLOSE");
+
+  // ── Reset semua filter ──
+  resetFilters();
+  Serial.println("[FILTER] Reset OK");
+
+  // ── WiFi ──
+  connectWiFi();
+
+  // ── Web Server ──
+  if (wifiConnected) {
+    server.on("/",          HTTP_GET,     handleRoot);
+    server.on("/weight",    HTTP_GET,     handleWeight);
+    server.on("/tare",      HTTP_POST,    handleTare);
+    server.on("/calibrate", HTTP_POST,    handleCalibrate);
+    server.on("/weight",    HTTP_OPTIONS, handleOptions);
+    server.on("/tare",      HTTP_OPTIONS, handleOptions);
+    server.on("/calibrate", HTTP_OPTIONS, handleOptions);
+    server.onNotFound([]() {
+      server.send(404, "application/json", "{\"error\":\"Not found\"}");
+    });
+    server.begin();
+    Serial.println("[WEB] Server started at http://" + wifiIP);
+  }
+
+  lcdPrint(0, "Siap Menimbang  ");
+  lcdPrint(1, wifiConnected ? ("IP:" + wifiIP).substring(0, 16) : "Offline Mode    ");
+
+  Serial.println("[SYSTEM] Siap! Konfigurasi optimasi:");
+  Serial.println("  NUM_READINGS     : " + String(NUM_READINGS));
+  Serial.println("  STABLE_READINGS  : " + String(STABLE_READINGS));
+  Serial.println("  READING_INTERVAL : " + String(READING_INTERVAL) + " ms");
+  Serial.println("  STAB_THRESHOLD   : " + String(STABILITY_THRESHOLD) + " g");
+  Serial.println("  EMA_ALPHA        : " + String(EMA_ALPHA));
+  Serial.println("  MEDIAN_WINDOW    : " + String(MEDIAN_WINDOW));
+  Serial.println("  OVERLOAD_LIMIT   : " + String(OVERLOAD_LIMIT) + " g");
+  Serial.println("  Endpoint         : " + String(ESP32_ENDPOINT));
+}
+
+void loop() {
+  // Handle web server
+  if (wifiConnected) server.handleClient();
+
+  // Auto-reconnect WiFi setiap 15 detik
+  unsigned long now = millis();
+  if (now - lastCheckWifi > 15000) {
+    lastCheckWifi = now;
+    if (WiFi.status() != WL_CONNECTED) {
+      wifiConnected = false;
+      WiFi.reconnect();
+      Serial.println("[WiFi] Reconnecting...");
+    } else if (!wifiConnected) {
+      wifiConnected = true;
+      wifiIP = WiFi.localIP().toString();
+      server.begin();
+      Serial.println("[WiFi] Kembali online: " + wifiIP);
+    }
+  }
+  processWeighing();
+}
